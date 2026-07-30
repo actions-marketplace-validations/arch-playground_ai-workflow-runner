@@ -2,18 +2,20 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
 import * as core from '@actions/core';
-import { getInputs, validateInputs } from './config';
+import { getInputs, validateInputs, validateDebugLogPath } from './config';
 import { INPUT_LIMITS } from './types';
-import { maskSecrets, validateWorkspacePath } from './security';
+import { maskSecrets, validateConfigPath } from './security';
 
 jest.mock('@actions/core');
 jest.mock('./security');
+jest.mock('fs', () => ({
+  ...jest.requireActual('fs'),
+  mkdirSync: jest.fn(),
+}));
 
 const mockCore = core as jest.Mocked<typeof core>;
 const mockMaskSecrets = maskSecrets as jest.MockedFunction<typeof maskSecrets>;
-const mockValidateWorkspacePath = validateWorkspacePath as jest.MockedFunction<
-  typeof validateWorkspacePath
->;
+const mockValidateConfigPath = validateConfigPath as jest.MockedFunction<typeof validateConfigPath>;
 
 function mockInputs(overrides: Record<string, string> = {}): void {
   const defaults: Record<string, string> = { workflow_path: 'test.md' };
@@ -307,13 +309,13 @@ describe('config', () => {
     it('validates opencode_config within workspace (7.2-UNIT-001, 7.2-UNIT-002)', () => {
       // Arrange
       mockInputs({ opencode_config: 'config/opencode.json' });
-      mockValidateWorkspacePath.mockReturnValue('/workspace/config/opencode.json');
+      mockValidateConfigPath.mockReturnValue('/workspace/config/opencode.json');
 
       // Act
       const inputs = getInputs();
 
       // Assert
-      expect(mockValidateWorkspacePath).toHaveBeenCalledWith(process.cwd(), 'config/opencode.json');
+      expect(mockValidateConfigPath).toHaveBeenCalledWith(process.cwd(), 'config/opencode.json');
       expect(inputs.opencodeConfig).toBe('/workspace/config/opencode.json');
     });
 
@@ -331,7 +333,7 @@ describe('config', () => {
     it('rejects opencode_config with path traversal (7.2-UNIT-003)', () => {
       // Arrange
       mockInputs({ opencode_config: '../../../etc/secrets' });
-      mockValidateWorkspacePath.mockImplementation(() => {
+      mockValidateConfigPath.mockImplementation(() => {
         throw new Error(
           'Invalid workflow path: absolute paths and parent directory references are not allowed'
         );
@@ -346,13 +348,13 @@ describe('config', () => {
     it('validates auth_config within workspace (7.2-UNIT-004, 7.2-UNIT-005)', () => {
       // Arrange
       mockInputs({ auth_config: 'config/auth.json' });
-      mockValidateWorkspacePath.mockReturnValue('/workspace/config/auth.json');
+      mockValidateConfigPath.mockReturnValue('/workspace/config/auth.json');
 
       // Act
       const inputs = getInputs();
 
       // Assert
-      expect(mockValidateWorkspacePath).toHaveBeenCalledWith(process.cwd(), 'config/auth.json');
+      expect(mockValidateConfigPath).toHaveBeenCalledWith(process.cwd(), 'config/auth.json');
       expect(inputs.authConfig).toBe('/workspace/config/auth.json');
     });
 
@@ -370,7 +372,7 @@ describe('config', () => {
     it('rejects auth_config with path traversal (7.2-UNIT-006)', () => {
       // Arrange
       mockInputs({ auth_config: '../../../etc/passwd' });
-      mockValidateWorkspacePath.mockImplementation(() => {
+      mockValidateConfigPath.mockImplementation(() => {
         throw new Error(
           'Invalid workflow path: absolute paths and parent directory references are not allowed'
         );
@@ -382,7 +384,33 @@ describe('config', () => {
       );
     });
 
-    it('does not call validateWorkspacePath when configs are empty', () => {
+    it('accepts auth_config with absolute path under runner temp (7.2-UNIT-007)', () => {
+      // Arrange
+      mockInputs({ auth_config: '/tmp/auth.json' });
+      mockValidateConfigPath.mockReturnValue('/tmp/auth.json');
+
+      // Act
+      const inputs = getInputs();
+
+      // Assert
+      expect(mockValidateConfigPath).toHaveBeenCalledWith(process.cwd(), '/tmp/auth.json');
+      expect(inputs.authConfig).toBe('/tmp/auth.json');
+    });
+
+    it('accepts opencode_config with absolute path under runner temp (7.2-UNIT-008)', () => {
+      // Arrange
+      mockInputs({ opencode_config: '/tmp/config.json' });
+      mockValidateConfigPath.mockReturnValue('/tmp/config.json');
+
+      // Act
+      const inputs = getInputs();
+
+      // Assert
+      expect(mockValidateConfigPath).toHaveBeenCalledWith(process.cwd(), '/tmp/config.json');
+      expect(inputs.opencodeConfig).toBe('/tmp/config.json');
+    });
+
+    it('does not call validateConfigPath when configs are empty', () => {
       // Arrange
       mockInputs();
 
@@ -390,7 +418,7 @@ describe('config', () => {
       getInputs();
 
       // Assert
-      expect(mockValidateWorkspacePath).not.toHaveBeenCalled();
+      expect(mockValidateConfigPath).not.toHaveBeenCalled();
     });
 
     describe('when GITHUB_WORKSPACE is set', () => {
@@ -412,13 +440,13 @@ describe('config', () => {
         // Arrange
         process.env.GITHUB_WORKSPACE = '/github/workspace';
         mockInputs({ opencode_config: 'config/opencode.json' });
-        mockValidateWorkspacePath.mockReturnValue('/github/workspace/config/opencode.json');
+        mockValidateConfigPath.mockReturnValue('/github/workspace/config/opencode.json');
 
         // Act
         const inputs = getInputs();
 
         // Assert
-        expect(mockValidateWorkspacePath).toHaveBeenCalledWith(
+        expect(mockValidateConfigPath).toHaveBeenCalledWith(
           '/github/workspace',
           'config/opencode.json'
         );
@@ -502,6 +530,122 @@ describe('config', () => {
       // Assert
       expect(inputs.listModels).toBe(true);
     });
+
+    describe('debug_log parsing', () => {
+      let originalActionsStepDebug: string | undefined;
+      let originalRunnerDebug: string | undefined;
+      let originalRunnerTemp: string | undefined;
+
+      beforeEach(() => {
+        originalActionsStepDebug = process.env.ACTIONS_STEP_DEBUG;
+        originalRunnerDebug = process.env.RUNNER_DEBUG;
+        originalRunnerTemp = process.env.RUNNER_TEMP;
+        delete process.env.ACTIONS_STEP_DEBUG;
+        delete process.env.RUNNER_DEBUG;
+      });
+
+      afterEach(() => {
+        if (originalActionsStepDebug === undefined) delete process.env.ACTIONS_STEP_DEBUG;
+        else process.env.ACTIONS_STEP_DEBUG = originalActionsStepDebug;
+        if (originalRunnerDebug === undefined) delete process.env.RUNNER_DEBUG;
+        else process.env.RUNNER_DEBUG = originalRunnerDebug;
+        if (originalRunnerTemp === undefined) delete process.env.RUNNER_TEMP;
+        else process.env.RUNNER_TEMP = originalRunnerTemp;
+      });
+
+      it('sets debugLog to true when debug_log input is "true"', () => {
+        // Arrange
+        mockInputs({ debug_log: 'true' });
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(true);
+      });
+
+      it('sets debugLog to false when debug_log input is "false"', () => {
+        // Arrange
+        mockInputs({ debug_log: 'false' });
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(false);
+      });
+
+      it('defaults debugLog to false when input is empty', () => {
+        // Arrange
+        mockInputs();
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(false);
+      });
+
+      it('sets debugLog to true when ACTIONS_STEP_DEBUG=true', () => {
+        // Arrange
+        process.env.ACTIONS_STEP_DEBUG = 'true';
+        mockInputs();
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(true);
+      });
+
+      it('sets debugLog to true when RUNNER_DEBUG=1', () => {
+        // Arrange
+        process.env.RUNNER_DEBUG = '1';
+        mockInputs();
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(true);
+      });
+
+      it('defaults debugLogPath to $RUNNER_TEMP/opencode-debug.log', () => {
+        // Arrange
+        process.env.RUNNER_TEMP = '/tmp/runner-temp';
+        mockInputs({ debug_log: 'true' });
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLogPath).toBe('/tmp/runner-temp/opencode-debug.log');
+      });
+
+      it('defaults debugLogPath to /tmp/opencode-debug.log when RUNNER_TEMP is unset', () => {
+        // Arrange
+        delete process.env.RUNNER_TEMP;
+        mockInputs({ debug_log: 'true' });
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLogPath).toBe('/tmp/opencode-debug.log');
+      });
+
+      it('does not validate debugLogPath when debugLog is false', () => {
+        // Arrange
+        mockInputs({ debug_log: 'false', debug_log_path: '/etc/bad-path/debug.log' });
+
+        // Act
+        const inputs = getInputs();
+
+        // Assert
+        expect(inputs.debugLog).toBe(false);
+        expect(inputs.debugLogPath).toBe('');
+      });
+    });
   });
 
   describe('action.yml schema', () => {
@@ -552,6 +696,22 @@ describe('config', () => {
       expect(input.required).toBe(false);
       expect(input.default).toBe('false');
     });
+
+    it('defines debug_log as optional with false default', () => {
+      // Assert
+      const input = actionInputs['debug_log']!;
+      expect(input).toBeDefined();
+      expect(input.required).toBe(false);
+      expect(input.default).toBe('false');
+    });
+
+    it('defines debug_log_path as optional with empty default', () => {
+      // Assert
+      const input = actionInputs['debug_log_path']!;
+      expect(input).toBeDefined();
+      expect(input.required).toBe(false);
+      expect(input.default).toBe('');
+    });
   });
 
   describe('validateInputs', () => {
@@ -567,6 +727,8 @@ describe('config', () => {
         timeoutMs: DEFAULT_TIMEOUT,
         maxValidationRetries: DEFAULT_VALIDATION_RETRY,
         listModels: false,
+        debugLog: false,
+        debugLogPath: '',
       };
 
       // Act
@@ -586,6 +748,8 @@ describe('config', () => {
         timeoutMs: DEFAULT_TIMEOUT,
         maxValidationRetries: DEFAULT_VALIDATION_RETRY,
         listModels: false,
+        debugLog: false,
+        debugLogPath: '',
       };
 
       // Act
@@ -605,6 +769,8 @@ describe('config', () => {
         timeoutMs: DEFAULT_TIMEOUT,
         maxValidationRetries: DEFAULT_VALIDATION_RETRY,
         listModels: false,
+        debugLog: false,
+        debugLogPath: '',
       };
 
       // Act
@@ -624,6 +790,8 @@ describe('config', () => {
         timeoutMs: DEFAULT_TIMEOUT,
         maxValidationRetries: DEFAULT_VALIDATION_RETRY,
         listModels: false,
+        debugLog: false,
+        debugLogPath: '',
       };
 
       // Act
@@ -643,6 +811,8 @@ describe('config', () => {
         timeoutMs: DEFAULT_TIMEOUT,
         maxValidationRetries: DEFAULT_VALIDATION_RETRY,
         listModels: false,
+        debugLog: false,
+        debugLogPath: '',
       };
 
       // Act
@@ -651,6 +821,68 @@ describe('config', () => {
       // Assert
       expect(result.valid).toBe(false);
       expect(result.errors[0]).toContain('exceeds maximum size');
+    });
+  });
+
+  describe('validateDebugLogPath', () => {
+    let originalRunnerTemp: string | undefined;
+
+    beforeEach(() => {
+      originalRunnerTemp = process.env.RUNNER_TEMP;
+    });
+
+    afterEach(() => {
+      if (originalRunnerTemp === undefined) delete process.env.RUNNER_TEMP;
+      else process.env.RUNNER_TEMP = originalRunnerTemp;
+    });
+
+    it('accepts absolute path under /tmp', () => {
+      // Act
+      const result = validateDebugLogPath('/workspace', '/tmp/debug.log');
+
+      // Assert
+      expect(result).toBe('/tmp/debug.log');
+    });
+
+    it('accepts absolute path under RUNNER_TEMP', () => {
+      // Arrange
+      process.env.RUNNER_TEMP = '/home/runner/temp';
+
+      // Act
+      const result = validateDebugLogPath('/workspace', '/home/runner/temp/debug.log');
+
+      // Assert
+      expect(result).toBe('/home/runner/temp/debug.log');
+    });
+
+    it('rejects absolute path outside safe directories', () => {
+      // Act & Assert
+      expect(() => validateDebugLogPath('/workspace', '/etc/debug.log')).toThrow(
+        'Invalid debug_log_path'
+      );
+    });
+
+    it('resolves relative path against workspace', () => {
+      // Act
+      const result = validateDebugLogPath('/workspace', 'logs/debug.log');
+
+      // Assert
+      expect(result).toBe('/workspace/logs/debug.log');
+    });
+
+    it('rejects relative path escaping workspace', () => {
+      // Act & Assert
+      expect(() => validateDebugLogPath('/workspace', '../../etc/debug.log')).toThrow(
+        'Invalid debug_log_path: path escapes the workspace directory'
+      );
+    });
+
+    it('creates parent directories', () => {
+      // Act
+      validateDebugLogPath('/workspace', 'deep/nested/dir/debug.log');
+
+      // Assert
+      expect(fs.mkdirSync).toHaveBeenCalledWith('/workspace/deep/nested/dir', { recursive: true });
     });
   });
 });

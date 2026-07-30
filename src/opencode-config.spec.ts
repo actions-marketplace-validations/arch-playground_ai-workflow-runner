@@ -1,7 +1,8 @@
 import * as core from '@actions/core';
 import * as fs from 'fs';
-import { createOpencode } from '@opencode-ai/sdk';
+import { createOpencode } from '@opencode-ai/sdk/v2';
 import { OpenCodeService, resetOpenCodeService } from './opencode';
+import { INPUT_LIMITS } from './types';
 import {
   MockClient,
   MockServer,
@@ -13,7 +14,7 @@ import {
 } from './opencode-test-helpers';
 
 jest.mock('@actions/core');
-jest.mock('@opencode-ai/sdk');
+jest.mock('@opencode-ai/sdk/v2');
 jest.mock('fs', () => {
   const actual = jest.requireActual<typeof import('fs')>('fs');
   return {
@@ -89,8 +90,8 @@ describe('OpenCodeService - config & reconnection', () => {
       const target = new OpenCodeService();
       await target.initialize();
 
-      // Wait for all reconnection attempts (3 attempts with 1s delay each)
-      await new Promise((resolve) => setTimeout(resolve, 3500));
+      // Wait for all reconnection attempts (initial + 2 retries with 1s delay each)
+      await new Promise((resolve) => setTimeout(resolve, 4000));
 
       expect(mockCore.error).toHaveBeenCalledWith(
         '[OpenCode] Event loop failed after max reconnection attempts. Session idle detection may not work.'
@@ -100,8 +101,180 @@ describe('OpenCodeService - config & reconnection', () => {
     }, 10000);
   });
 
+  describe('event stream heartbeat', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('triggers reconnection when no events received within heartbeat interval', async () => {
+      // Arrange
+      const hangControl = createEventGenerator();
+      const resumeControl = createEventGenerator();
+
+      mockClient.event.subscribe
+        .mockImplementationOnce(() => Promise.resolve({ stream: hangControl.generator }))
+        .mockImplementationOnce(() => Promise.resolve({ stream: resumeControl.generator }));
+
+      const target = new OpenCodeService();
+      await target.initialize();
+
+      // Act
+      hangControl.hang();
+      await jest.advanceTimersByTimeAsync(INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS + 10);
+      await jest.advanceTimersByTimeAsync(10);
+      await jest.advanceTimersByTimeAsync(1100);
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Assert
+      expect(mockCore.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Event stream heartbeat timeout')
+      );
+      expect(mockClient.event.subscribe).toHaveBeenCalledTimes(2);
+
+      resumeControl.stop();
+      target.dispose();
+    });
+
+    it('does not trigger reconnection when events keep flowing within heartbeat interval', async () => {
+      // Arrange
+      const target = new OpenCodeService();
+      await target.initialize();
+
+      // Act: emit events at intervals shorter than heartbeat, advance past total that would exceed one heartbeat
+      eventControl.emit({ type: 'message.updated', properties: {} });
+      await jest.advanceTimersByTimeAsync(10);
+
+      eventControl.emit({ type: 'message.updated', properties: {} });
+      await jest.advanceTimersByTimeAsync(INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS - 100);
+
+      eventControl.emit({ type: 'message.updated', properties: {} });
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Assert: no heartbeat warning triggered
+      expect(mockCore.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('Event stream heartbeat timeout')
+      );
+      expect(mockClient.event.subscribe).toHaveBeenCalledTimes(1);
+
+      eventControl.stop();
+      target.dispose();
+    });
+
+    it('clears heartbeat timer and stops reconnection on dispose', async () => {
+      // Arrange
+      const target = new OpenCodeService();
+      await target.initialize();
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Act
+      target.dispose();
+      await jest.advanceTimersByTimeAsync(INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS + 10);
+
+      // Assert
+      expect(mockCore.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('Event stream heartbeat timeout')
+      );
+      expect(mockClient.event.subscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('re-establishes event flow after heartbeat-triggered reconnection', async () => {
+      // Arrange
+      const hangControl = createEventGenerator();
+      const reconnectControl = createEventGenerator();
+
+      mockClient.event.subscribe
+        .mockImplementationOnce(() => Promise.resolve({ stream: hangControl.generator }))
+        .mockImplementationOnce(() => Promise.resolve({ stream: reconnectControl.generator }));
+
+      mockClient.session.create.mockResolvedValue({ data: { id: 'session-reconnect' } });
+      mockClient.session.promptAsync.mockResolvedValue({ data: {} });
+
+      const target = new OpenCodeService();
+      await target.initialize();
+
+      // Start a session so we can verify idle detection works after reconnect
+      let sessionResolved = false;
+      void target.runSession('test prompt', 600_000).then((result) => {
+        sessionResolved = true;
+        return result;
+      });
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Act: stream hangs, triggering heartbeat reconnection
+      hangControl.hang();
+      await jest.advanceTimersByTimeAsync(INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS + 10);
+
+      // Allow reconnect delay (1000ms) + microtasks
+      await jest.advanceTimersByTimeAsync(10);
+      await jest.advanceTimersByTimeAsync(1100);
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Emit session.idle on the reconnected stream — this should resolve the session
+      reconnectControl.emit({
+        type: 'session.idle',
+        properties: { sessionID: 'session-reconnect', status: { type: 'idle' } },
+      });
+      await jest.advanceTimersByTimeAsync(10);
+
+      // Assert: reconnection occurred AND session idle detection worked
+      expect(mockCore.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Event stream heartbeat timeout')
+      );
+      expect(mockClient.event.subscribe).toHaveBeenCalledTimes(2);
+      expect(sessionResolved).toBe(true);
+
+      reconnectControl.stop();
+      target.dispose();
+    });
+
+    it('exhausts reconnection attempts on consecutive heartbeat timeouts', async () => {
+      // maxReconnectAttempts=3: initial + 2 retries, then failure on 3rd timeout
+      const hangControls = Array.from({ length: 3 }, () => createEventGenerator());
+
+      const subscribeMock = mockClient.event.subscribe;
+      for (const ctrl of hangControls) {
+        subscribeMock.mockImplementationOnce(() => Promise.resolve({ stream: ctrl.generator }));
+      }
+
+      const target = new OpenCodeService();
+      await target.initialize();
+
+      // Act: 3 consecutive heartbeat timeouts
+      for (const ctrl of hangControls) {
+        ctrl.hang();
+        await jest.advanceTimersByTimeAsync(INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS + 10);
+        await jest.advanceTimersByTimeAsync(1100);
+        await jest.advanceTimersByTimeAsync(10);
+      }
+
+      // Assert: heartbeat timeouts exhaust reconnection attempts like any other error
+      expect(mockCore.error).toHaveBeenCalledWith(
+        expect.stringContaining('Event loop failed after max reconnection attempts')
+      );
+      // initial subscribe + 2 reconnect attempts (attempt 1 and 2 pass < 3 check, attempt 3 fails)
+      expect(subscribeMock).toHaveBeenCalledTimes(3);
+
+      target.dispose();
+    }, 15000);
+  });
+
   describe('config loading', () => {
     const DEFAULT_SERVER_OPTIONS = { hostname: '127.0.0.1', port: 0 };
+    const DEFAULT_PERMISSION = {
+      '*': 'allow',
+      lsp: 'allow',
+      question: 'deny',
+      plan_enter: 'deny',
+      plan_exit: 'deny',
+    };
+    const serverOptionsWithPermission = (config?: Record<string, unknown>) => ({
+      ...DEFAULT_SERVER_OPTIONS,
+      config: { ...config, permission: DEFAULT_PERMISSION },
+    });
 
     beforeEach(() => {
       mockReadFile.mockResolvedValue('{}');
@@ -130,16 +303,15 @@ describe('OpenCodeService - config & reconnection', () => {
       await target.initialize({ opencodeConfig: '/workspace/config.json' });
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: configData,
-      });
+      expect(mockCreateOpencode).toHaveBeenCalledWith(
+        serverOptionsWithPermission({ provider: { anthropic: { options: { apiKey: 'test' } } } })
+      );
     });
 
     it('7.3-UNIT-003: reads auth_config file as JSON', async () => {
       // Arrange
       const authContent = JSON.stringify({
-        provider: { anthropic: { options: { apiKey: 'sk-test' } } },
+        'github-copilot': { type: 'oauth', access: 'gho_test', refresh: 'gho_test', expires: 0 },
       });
       mockReadFile.mockResolvedValue(authContent);
 
@@ -151,9 +323,11 @@ describe('OpenCodeService - config & reconnection', () => {
       expect(mockReadFile).toHaveBeenCalledWith('/workspace/auth.json', 'utf-8');
     });
 
-    it('7.3-UNIT-004: passes auth to createOpencode() options merged into config', async () => {
+    it('7.3-UNIT-004: calls auth.set() for each provider in auth_config', async () => {
       // Arrange
-      const authData = { provider: { anthropic: { options: { apiKey: 'sk-test' } } } };
+      const authData = {
+        'github-copilot': { type: 'oauth', access: 'gho_test', refresh: 'gho_test', expires: 0 },
+      };
       mockReadFile.mockResolvedValue(JSON.stringify(authData));
 
       // Act
@@ -161,9 +335,10 @@ describe('OpenCodeService - config & reconnection', () => {
       await target.initialize({ authConfig: '/workspace/auth.json' });
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: authData,
+      expect(mockCreateOpencode).toHaveBeenCalledWith(serverOptionsWithPermission());
+      expect(mockClient.auth.set).toHaveBeenCalledWith({
+        providerID: 'github-copilot',
+        auth: authData['github-copilot'],
       });
     });
 
@@ -173,10 +348,9 @@ describe('OpenCodeService - config & reconnection', () => {
       await target.initialize({ model: 'claude-sonnet-4-5-20250929' });
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: { model: 'claude-sonnet-4-5-20250929' },
-      });
+      expect(mockCreateOpencode).toHaveBeenCalledWith(
+        serverOptionsWithPermission({ model: 'claude-sonnet-4-5-20250929' })
+      );
     });
 
     it('7.3-UNIT-006: throws config file not found with basename', async () => {
@@ -243,13 +417,13 @@ describe('OpenCodeService - config & reconnection', () => {
       expect((error as Error).message).not.toContain('/very/long/secret/path');
     });
 
-    it('7.3-UNIT-011: without any config options calls createOpencode() without config', async () => {
+    it('7.3-UNIT-011: without any config options still injects permission config', async () => {
       // Act
       const target = new OpenCodeService();
       await target.initialize();
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith(DEFAULT_SERVER_OPTIONS);
+      expect(mockCreateOpencode).toHaveBeenCalledWith(serverOptionsWithPermission());
     });
 
     it('7.3-UNIT-012: with model only sets config.model without loading files', async () => {
@@ -259,16 +433,15 @@ describe('OpenCodeService - config & reconnection', () => {
 
       // Assert
       expect(mockReadFile).not.toHaveBeenCalled();
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: { model: 'gpt-4' },
-      });
+      expect(mockCreateOpencode).toHaveBeenCalledWith(
+        serverOptionsWithPermission({ model: 'gpt-4' })
+      );
     });
 
-    it('7.3-UNIT-013: with all three options merges correctly', async () => {
+    it('7.3-UNIT-013: with all three options passes config and model to createOpencode and auth via auth.set()', async () => {
       // Arrange
       const configData = { setting1: 'value1', model: 'default-model' };
-      const authData = { provider: { anthropic: { options: { apiKey: 'sk-123' } } } };
+      const authData = { anthropic: { type: 'api', key: 'sk-123' } };
 
       mockReadFile
         .mockResolvedValueOnce(JSON.stringify(configData))
@@ -283,47 +456,40 @@ describe('OpenCodeService - config & reconnection', () => {
       });
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: {
-          setting1: 'value1',
-          provider: { anthropic: { options: { apiKey: 'sk-123' } } },
-          model: 'claude-opus-4-6',
-        },
+      expect(mockCreateOpencode).toHaveBeenCalledWith(
+        serverOptionsWithPermission({ setting1: 'value1', model: 'claude-opus-4-6' })
+      );
+      expect(mockClient.auth.set).toHaveBeenCalledWith({
+        providerID: 'anthropic',
+        auth: { type: 'api', key: 'sk-123' },
       });
     });
 
-    it('7.3-UNIT-014: deep merges overlapping provider keys from config and auth', async () => {
+    it('7.3-UNIT-014: calls auth.set() for each provider in auth_config', async () => {
       // Arrange
-      const configData = {
-        provider: { openai: { options: { apiKey: 'sk-openai' } } },
-        model: 'gpt-4',
-      };
       const authData = {
-        provider: { anthropic: { options: { apiKey: 'sk-anthropic' } } },
+        anthropic: { type: 'api', key: 'sk-anthropic' },
+        'github-copilot': { type: 'oauth', access: 'gho_test', refresh: 'gho_test', expires: 0 },
       };
 
-      mockReadFile
-        .mockResolvedValueOnce(JSON.stringify(configData))
-        .mockResolvedValueOnce(JSON.stringify(authData));
+      mockReadFile.mockResolvedValueOnce(JSON.stringify(authData));
 
       // Act
       const target = new OpenCodeService();
       await target.initialize({
-        opencodeConfig: '/workspace/config.json',
         authConfig: '/workspace/auth.json',
       });
 
       // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: {
-          provider: {
-            openai: { options: { apiKey: 'sk-openai' } },
-            anthropic: { options: { apiKey: 'sk-anthropic' } },
-          },
-          model: 'gpt-4',
-        },
+      expect(mockCreateOpencode).toHaveBeenCalledWith(serverOptionsWithPermission());
+      expect(mockClient.auth.set).toHaveBeenCalledTimes(2);
+      expect(mockClient.auth.set).toHaveBeenCalledWith({
+        providerID: 'anthropic',
+        auth: { type: 'api', key: 'sk-anthropic' },
+      });
+      expect(mockClient.auth.set).toHaveBeenCalledWith({
+        providerID: 'github-copilot',
+        auth: { type: 'oauth', access: 'gho_test', refresh: 'gho_test', expires: 0 },
       });
     });
 
@@ -354,7 +520,7 @@ describe('OpenCodeService - config & reconnection', () => {
       expect((error as Error).message).not.toContain('/very/secret/deep/path');
     });
 
-    it('7.3-UNIT-017: handles non-object JSON values in config file', async () => {
+    it('7.3-UNIT-017: handles non-object JSON values in config file by ignoring them', async () => {
       // Arrange
       mockReadFile.mockResolvedValue('"just a string"');
 
@@ -362,42 +528,21 @@ describe('OpenCodeService - config & reconnection', () => {
       const target = new OpenCodeService();
       await target.initialize({ opencodeConfig: '/workspace/config.json' });
 
-      // Assert
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: 'just a string',
-      });
+      // Assert - non-object JSON is discarded, only permission config remains
+      expect(mockCreateOpencode).toHaveBeenCalledWith(serverOptionsWithPermission());
     });
 
-    it('7.3-UNIT-018: deep merges overlapping provider keys with auth taking precedence', async () => {
+    it('7.3-UNIT-018: auth.set() error throws with provider name', async () => {
       // Arrange
-      const configData = {
-        provider: { anthropic: { options: { apiKey: 'from-config', timeout: 5000 } } },
-      };
-      const authData = {
-        provider: { anthropic: { options: { apiKey: 'from-auth', org: 'test-org' } } },
-      };
+      const authData = { anthropic: { type: 'api', key: 'sk-bad' } };
+      mockReadFile.mockResolvedValueOnce(JSON.stringify(authData));
+      mockClient.auth.set.mockResolvedValueOnce({ error: { message: 'Invalid credentials' } });
 
-      mockReadFile
-        .mockResolvedValueOnce(JSON.stringify(configData))
-        .mockResolvedValueOnce(JSON.stringify(authData));
-
-      // Act
+      // Act & Assert
       const target = new OpenCodeService();
-      await target.initialize({
-        opencodeConfig: '/workspace/config.json',
-        authConfig: '/workspace/auth.json',
-      });
-
-      // Assert - auth's provider object overrides config's at the provider level (one-level deep merge)
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        ...DEFAULT_SERVER_OPTIONS,
-        config: {
-          provider: {
-            anthropic: { options: { apiKey: 'from-auth', org: 'test-org' } },
-          },
-        },
-      });
+      await expect(target.initialize({ authConfig: '/workspace/auth.json' })).rejects.toThrow(
+        'Failed to set auth for provider anthropic'
+      );
     });
   });
 });

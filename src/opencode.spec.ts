@@ -1,5 +1,5 @@
 import * as core from '@actions/core';
-import { createOpencode, OpencodeClient } from '@opencode-ai/sdk';
+import { createOpencode, OpencodeClient } from '@opencode-ai/sdk/v2';
 import {
   OpenCodeService,
   getOpenCodeService,
@@ -18,7 +18,7 @@ import {
 } from './opencode-test-helpers';
 
 jest.mock('@actions/core');
-jest.mock('@opencode-ai/sdk');
+jest.mock('@opencode-ai/sdk/v2');
 
 const mockCreateOpencode = createOpencode as jest.MockedFunction<typeof createOpencode>;
 const mockCore = core as jest.Mocked<typeof core>;
@@ -73,10 +73,9 @@ describe('OpenCodeService', () => {
     it('creates client and server', async () => {
       const target = new OpenCodeService();
       await target.initialize();
-      expect(mockCreateOpencode).toHaveBeenCalledWith({
-        hostname: '127.0.0.1',
-        port: 0,
-      });
+      expect(mockCreateOpencode).toHaveBeenCalledWith(
+        expect.objectContaining({ hostname: '127.0.0.1', port: 0 })
+      );
       expect(mockCore.info).toHaveBeenCalledWith('[OpenCode] Initializing SDK server...');
       expect(mockCore.info).toHaveBeenCalledWith('[OpenCode] Server started on localhost');
     });
@@ -202,9 +201,19 @@ describe('OpenCodeService', () => {
       expect(result).toHaveLength(3);
       expect(result).toEqual(
         expect.arrayContaining([
-          { id: 'claude-3-opus', name: 'Claude 3 Opus', provider: 'Anthropic' },
-          { id: 'claude-3-sonnet', name: 'Claude 3 Sonnet', provider: 'Anthropic' },
-          { id: 'gpt-4', name: 'GPT-4', provider: 'OpenAI' },
+          {
+            id: 'claude-3-opus',
+            name: 'Claude 3 Opus',
+            provider: 'Anthropic',
+            providerId: 'anthropic',
+          },
+          {
+            id: 'claude-3-sonnet',
+            name: 'Claude 3 Sonnet',
+            provider: 'Anthropic',
+            providerId: 'anthropic',
+          },
+          { id: 'gpt-4', name: 'GPT-4', provider: 'OpenAI', providerId: 'openai' },
         ])
       );
     });

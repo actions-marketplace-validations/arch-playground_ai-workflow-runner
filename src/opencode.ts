@@ -1,9 +1,12 @@
-import { createOpencode, type OpencodeClient } from '@opencode-ai/sdk';
+import { createOpencode, type OpencodeClient } from '@opencode-ai/sdk/v2';
+import type { ToolState } from '@opencode-ai/sdk/v2';
 import * as core from '@actions/core';
 import * as fs from 'fs';
 import * as path from 'path';
 import { OpenCodeSession, INPUT_LIMITS } from './types.js';
 import { truncateString } from './security.js';
+import { getToolLoggerFactory } from './tool-loggers/index.js';
+import { getDebugLogWriter } from './debug-log-writer.js';
 
 export interface InitializeOptions {
   opencodeConfig?: string;
@@ -13,16 +16,18 @@ export interface InitializeOptions {
 
 const SESSION_STATUS = {
   IDLE: 'idle',
-  ERROR: 'error',
-  DISCONNECTED: 'disconnected',
+  RETRY: 'retry',
+  BUSY: 'busy',
 } as const;
 
 const EVENT_TYPES = {
-  PERMISSION_UPDATED: 'permission.updated',
+  PERMISSION_ASKED: 'permission.asked',
   MESSAGE_UPDATED: 'message.updated',
   MESSAGE_PART_UPDATED: 'message.part.updated',
   SESSION_IDLE: 'session.idle',
   SESSION_STATUS: 'session.status',
+  SESSION_ERROR: 'session.error',
+  SESSION_COMPACTED: 'session.compacted',
 } as const;
 
 interface OpenCodeServerInfo {
@@ -77,6 +82,7 @@ export class OpenCodeService {
   private eventLoopAbortController: AbortController | null = null;
   private sessionCompletionCallbacks: Map<string, SessionCallbacks> = new Map();
   private sessionMessageState: Map<string, SessionMessageState> = new Map();
+  private heartbeatTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   async initialize(options?: InitializeOptions): Promise<void> {
     if (this.initializationError) {
@@ -103,10 +109,9 @@ export class OpenCodeService {
       port: 0,
     };
 
-    const config = await this.buildSdkConfig(options);
-    if (config) {
-      serverOptions.config = config;
-    }
+    serverOptions.config = await this.buildSdkConfig(options);
+
+    process.env.OPENCODE_EXPERIMENTAL_LSP_TOOL = 'true';
 
     const opencode = await createOpencode(serverOptions);
     this.client = opencode.client;
@@ -114,58 +119,67 @@ export class OpenCodeService {
     this.isInitialized = true;
     core.info('[OpenCode] Server started on localhost');
     core.debug(`[OpenCode] Server URL: ${this.server?.url ?? 'unknown'}`);
+
+    if (options?.authConfig) {
+      await this.applyAuth(options.authConfig);
+    }
+
     this.eventLoopAbortController = new AbortController();
     this.startEventLoop();
   }
 
-  private async buildSdkConfig(
-    options?: InitializeOptions
-  ): Promise<Record<string, unknown> | undefined> {
-    if (!options?.opencodeConfig && !options?.authConfig && !options?.model) {
-      return undefined;
-    }
+  private async applyAuth(authConfigPath: string): Promise<void> {
+    const authData = await this.loadJsonFile(authConfigPath, 'auth');
+    if (!this.client) throw new Error('OpenCode client not initialized');
 
+    for (const [providerId, credentials] of Object.entries(authData)) {
+      core.info(`[OpenCode] Setting auth for provider: ${providerId}`);
+      const response = await this.client.auth.set({
+        providerID: providerId,
+        auth: credentials as Parameters<typeof this.client.auth.set>[0]['auth'],
+      });
+      if (response.error) {
+        throw new Error(
+          `Failed to set auth for provider ${providerId}: ${JSON.stringify(response.error)}`
+        );
+      }
+    }
+  }
+
+  private async buildSdkConfig(options?: InitializeOptions): Promise<Record<string, unknown>> {
     let sdkConfig: Record<string, unknown> = {};
 
-    if (options.opencodeConfig) {
-      sdkConfig = await this.loadJsonFile(options.opencodeConfig, 'config');
+    if (options?.opencodeConfig) {
+      const loaded = await this.loadJsonFile(options.opencodeConfig, 'config');
+      if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+        sdkConfig = loaded;
+      }
     }
-    if (options.authConfig) {
-      const authData = await this.loadJsonFile(options.authConfig, 'auth');
-      sdkConfig = this.mergeConfigs(sdkConfig, authData);
-    }
-    if (options.model) {
+    if (options?.model) {
       sdkConfig.model = options.model;
     }
+
+    sdkConfig.permission = this.buildPermissionConfig(
+      sdkConfig.permission as Record<string, unknown> | undefined
+    );
 
     return sdkConfig;
   }
 
-  private mergeConfigs(
-    base: Record<string, unknown>,
-    override: Record<string, unknown>
-  ): Record<string, unknown> {
-    const result = { ...base };
-    for (const key of Object.keys(override)) {
-      const baseVal = result[key];
-      const overrideVal = override[key];
-      if (
-        baseVal &&
-        overrideVal &&
-        typeof baseVal === 'object' &&
-        typeof overrideVal === 'object' &&
-        !Array.isArray(baseVal) &&
-        !Array.isArray(overrideVal)
-      ) {
-        result[key] = {
-          ...(baseVal as Record<string, unknown>),
-          ...(overrideVal as Record<string, unknown>),
-        };
-      } else {
-        result[key] = overrideVal;
-      }
+  private buildPermissionConfig(existing?: Record<string, unknown>): Record<string, string> {
+    const defaults: Record<string, string> = {
+      '*': 'allow',
+      lsp: 'allow',
+      question: 'deny',
+      plan_enter: 'deny',
+      plan_exit: 'deny',
+    };
+
+    if (!existing || Object.keys(existing).length === 0) {
+      return defaults;
     }
-    return result;
+
+    return { ...defaults, ...(existing as Record<string, string>) };
   }
 
   private async loadJsonFile(filePath: string, label: string): Promise<Record<string, unknown>> {
@@ -186,7 +200,9 @@ export class OpenCodeService {
     }
   }
 
-  async listModels(): Promise<Array<{ id: string; name: string; provider: string }>> {
+  async listModels(): Promise<
+    Array<{ id: string; name: string; provider: string; providerId: string }>
+  > {
     if (this.isDisposed) {
       throw new Error('OpenCode service disposed - cannot list models');
     }
@@ -195,10 +211,15 @@ export class OpenCodeService {
     const response = await this.client.config.providers();
     if (!response.data) throw new Error('Failed to retrieve providers');
 
-    const models: Array<{ id: string; name: string; provider: string }> = [];
+    const models: Array<{ id: string; name: string; provider: string; providerId: string }> = [];
     for (const provider of response.data.providers) {
       for (const model of Object.values(provider.models)) {
-        models.push({ id: model.id, name: model.name, provider: provider.name });
+        models.push({
+          id: model.id,
+          name: model.name,
+          provider: provider.name,
+          providerId: provider.id,
+        });
       }
     }
     return models;
@@ -214,7 +235,7 @@ export class OpenCodeService {
     }
     if (!this.client) throw new Error('OpenCode client not initialized - call initialize() first');
 
-    const sessionResponse = await this.client.session.create({ body: { title: 'AI Workflow' } });
+    const sessionResponse = await this.client.session.create({ title: 'AI Workflow' });
     if (!sessionResponse.data) throw new Error('Failed to create OpenCode session');
 
     const sessionId = sessionResponse.data.id;
@@ -226,12 +247,14 @@ export class OpenCodeService {
     });
 
     core.info(`[OpenCode] Session created: ${sessionId}`);
+    core.info(this.formatTimestampedLog('Session started'));
+    getDebugLogWriter().writeSessionEvent('Session started');
 
     const idlePromise = this.waitForSessionIdle(sessionId, timeoutMs, abortSignal);
 
     const promptResponse = await this.client.session.promptAsync({
-      path: { id: sessionId },
-      body: { parts: [{ type: 'text', text: prompt }] },
+      sessionID: sessionId,
+      parts: [{ type: 'text', text: prompt }],
     });
     if (promptResponse.error) {
       const callbacks = this.sessionCompletionCallbacks.get(sessionId);
@@ -240,7 +263,7 @@ export class OpenCodeService {
       throw new Error(`Prompt failed: ${JSON.stringify(promptResponse.error)}`);
     }
 
-    core.info('[OpenCode] Prompt sent, waiting for completion...');
+    core.info(this.formatTimestampedLog('Prompt sent, waiting for completion...'));
     await idlePromise;
 
     return { sessionId, lastMessage: this.getLastMessage(sessionId) };
@@ -265,13 +288,15 @@ export class OpenCodeService {
 
     const truncatedMessage = truncateString(message, INPUT_LIMITS.MAX_VALIDATION_OUTPUT_SIZE);
 
-    core.info(`[OpenCode] Sending follow-up: ${truncatedMessage.substring(0, 100)}...`);
+    core.info(
+      this.formatTimestampedLog(`Sending follow-up: ${truncatedMessage.substring(0, 100)}...`)
+    );
 
     const idlePromise = this.waitForSessionIdle(sessionId, timeoutMs, abortSignal);
 
     await this.client.session.promptAsync({
-      path: { id: sessionId },
-      body: { parts: [{ type: 'text', text: truncatedMessage }] },
+      sessionID: sessionId,
+      parts: [{ type: 'text', text: truncatedMessage }],
     });
 
     await idlePromise;
@@ -299,6 +324,8 @@ export class OpenCodeService {
     }
     this.sessionCompletionCallbacks.clear();
 
+    this.clearHeartbeatTimer();
+
     const eventController = this.eventLoopAbortController;
     const server = this.server;
 
@@ -317,6 +344,13 @@ export class OpenCodeService {
     }
   }
 
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimeoutId) {
+      clearTimeout(this.heartbeatTimeoutId);
+      this.heartbeatTimeoutId = null;
+    }
+  }
+
   private startEventLoop(): void {
     if (!this.client) return;
     const client = this.client;
@@ -324,25 +358,63 @@ export class OpenCodeService {
     const maxReconnectAttempts = 3;
     const reconnectDelayMs = 1000;
 
+    const isHeartbeatError = (error: unknown): boolean =>
+      error instanceof Error && error.message === 'Event stream heartbeat timeout';
+
+    const raceNextEventAgainstHeartbeat = async (
+      iterator: AsyncIterator<unknown>
+    ): Promise<IteratorResult<unknown>> => {
+      const heartbeatPromise = new Promise<never>((_, reject) => {
+        this.heartbeatTimeoutId = setTimeout(() => {
+          reject(new Error('Event stream heartbeat timeout'));
+        }, INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS);
+      });
+
+      try {
+        return (await Promise.race([iterator.next(), heartbeatPromise])) as IteratorResult<
+          unknown,
+          void
+        >;
+      } catch (error) {
+        core.warning(
+          `[OpenCode] Event stream heartbeat timeout - no events in ${INPUT_LIMITS.EVENT_STREAM_HEARTBEAT_MS}ms, reconnecting...`
+        );
+        void iterator.return?.(undefined);
+        throw error;
+      } finally {
+        this.clearHeartbeatTimer();
+      }
+    };
+
+    const consumeEventStream = async (iterator: AsyncIterator<unknown>): Promise<void> => {
+      while (!signal?.aborted) {
+        const result = await raceNextEventAgainstHeartbeat(iterator);
+        if (result.done) break;
+        this.handleEvent(result.value, client);
+      }
+    };
+
     const runLoop = async (attempt: number = 0): Promise<void> => {
       try {
+        if (this.isDisposed) return;
         const eventResult = await client.event.subscribe();
-        for await (const event of eventResult.stream) {
-          if (signal?.aborted) break;
-          this.handleEvent(event, client);
-        }
+        const iterator = eventResult.stream[Symbol.asyncIterator]();
+        await consumeEventStream(iterator);
       } catch (error) {
         if (signal?.aborted) return;
 
+        const heartbeat = isHeartbeatError(error);
+        const nextAttempt = attempt + 1;
+
         core.warning(
-          `[OpenCode] Event loop error (attempt ${attempt + 1}/${maxReconnectAttempts}): ${String(error)}`
+          `[OpenCode] Event loop ${heartbeat ? 'heartbeat timeout' : 'error'} (attempt ${nextAttempt}/${maxReconnectAttempts}): ${String(error)}`
         );
 
-        if (attempt < maxReconnectAttempts - 1) {
+        if (nextAttempt < maxReconnectAttempts) {
           core.info(`[OpenCode] Attempting to reconnect event loop in ${reconnectDelayMs}ms...`);
           await this.abortableDelay(reconnectDelayMs, signal);
-          if (!signal?.aborted) {
-            void runLoop(attempt + 1);
+          if (!signal?.aborted && !this.isDisposed) {
+            void runLoop(nextAttempt);
           }
         } else {
           this.handleEventLoopFailure();
@@ -382,8 +454,8 @@ export class OpenCodeService {
     const parsedEvent = event as ParsedEvent;
 
     switch (parsedEvent.type) {
-      case EVENT_TYPES.PERMISSION_UPDATED:
-        this.handlePermissionUpdated(parsedEvent, client);
+      case EVENT_TYPES.PERMISSION_ASKED:
+        this.handlePermissionAsked(parsedEvent, client);
         break;
       case EVENT_TYPES.MESSAGE_UPDATED:
         this.handleMessageUpdated(parsedEvent);
@@ -395,21 +467,61 @@ export class OpenCodeService {
       case EVENT_TYPES.SESSION_STATUS:
         this.handleSessionStatusChange(parsedEvent);
         break;
+      case EVENT_TYPES.SESSION_ERROR:
+        this.handleSessionError(parsedEvent);
+        break;
+      case EVENT_TYPES.SESSION_COMPACTED:
+        this.handleSessionCompacted(parsedEvent);
+        break;
     }
   }
 
-  private handlePermissionUpdated(event: ParsedEvent, client: OpencodeClient): void {
-    const permission = event.properties as { sessionID?: string; id?: string };
+  private handlePermissionAsked(event: ParsedEvent, client: OpencodeClient): void {
+    const permission = event.properties as {
+      sessionID?: string;
+      id?: string;
+      permission?: string;
+      description?: string;
+    };
     if (permission.sessionID && permission.id) {
-      void client
-        .postSessionIdPermissionsPermissionId({
-          path: { id: permission.sessionID, permissionID: permission.id },
-          body: { response: 'always' },
+      const permissionLabel = permission.permission || permission.id;
+      core.info(
+        this.formatTimestampedLog(
+          `Permission requested: ${permissionLabel}${permission.description ? ` - ${permission.description}` : ''}`
+        )
+      );
+      void client.permission
+        .reply({ requestID: permission.id, reply: 'always' })
+        .then(() => {
+          core.info(this.formatTimestampedLog(`Permission auto-approved: ${permissionLabel}`));
         })
-        .catch((err) => {
+        .catch((err: Error) => {
           core.warning(`[OpenCode] Failed to auto-approve permission ${permission.id}: ${err}`);
         });
     }
+  }
+
+  private handleSessionError(event: ParsedEvent): void {
+    const props = event.properties as {
+      sessionID?: string;
+      error?: { type?: string; message?: string } | string;
+    };
+    const sessionID = props?.sessionID;
+    if (!sessionID) return;
+    const errorMessage =
+      typeof props?.error === 'string'
+        ? props.error
+        : (props?.error as { message?: string })?.message || 'unknown error';
+    core.error(this.formatTimestampedLog(`Session error for ${sessionID}: ${errorMessage}`));
+    this.finalizeSession(sessionID, true, errorMessage);
+  }
+
+  private handleSessionCompacted(event: ParsedEvent): void {
+    const props = event.properties as { sessionID?: string };
+    const sessionID = props?.sessionID;
+    if (!sessionID) return;
+    core.info(this.formatTimestampedLog(`Session compacted for ${sessionID}`));
+    getDebugLogWriter().writeSessionEvent(`Session compacted for ${sessionID}`);
   }
 
   private handleMessageUpdated(event: ParsedEvent): void {
@@ -438,7 +550,9 @@ export class OpenCodeService {
           messageID?: string;
           sessionID?: string;
           tool?: string;
-          state?: { status?: string };
+          state?: ToolState;
+          auto?: boolean;
+          overflow?: boolean;
         };
       }
     )?.part;
@@ -447,16 +561,49 @@ export class OpenCodeService {
       this.handleTextPart(part);
     }
 
-    if (part?.type === 'tool' && part.tool && part.state?.status) {
-      core.info(`[OpenCode] Tool: ${part.tool} - ${part.state.status}`);
+    if (part?.type === 'compaction' && part.sessionID) {
+      const autoLabel = part.auto ? 'auto' : 'manual';
+      const overflowLabel = part.overflow ? ' (overflow)' : '';
+      core.info(
+        this.formatTimestampedLog(
+          `Context compaction triggered [${autoLabel}${overflowLabel}] for session ${part.sessionID}`
+        )
+      );
+      getDebugLogWriter().writeSessionEvent(
+        `Context compaction triggered [${autoLabel}${overflowLabel}] for session ${part.sessionID}`
+      );
     }
+
+    if (part?.type === 'tool' && part.tool && part.state) {
+      const logger = getToolLoggerFactory().getLogger(part.tool);
+      const message = logger.formatLog(part.tool, part.state);
+      const logLine = this.formatTimestampedLog(message);
+      if (part.state.status === 'pending') {
+        core.debug(logLine);
+      } else if (part.state.status === 'error') {
+        core.warning(logLine);
+      } else {
+        core.info(logLine);
+      }
+
+      if (part.state.status !== 'pending') {
+        const debugLog = logger.formatDebugLog(part.tool, part.state);
+        if (debugLog) {
+          getDebugLogWriter().writeToolEvent(debugLog);
+        }
+      }
+    }
+  }
+
+  private formatTimestampedLog(message: string): string {
+    return `[${new Date().toISOString()}] [OpenCode] ${message}`;
   }
 
   private handleTextPart(part: { text?: string; messageID?: string; sessionID?: string }): void {
     const state = this.sessionMessageState.get(part.sessionID!);
     if (state) {
       if (!state.currentMessageId || part.messageID === state.currentMessageId) {
-        core.info(`[OpenCode] ${part.text}`);
+        core.info(this.formatTimestampedLog(part.text!));
         state.messageBuffer += part.text;
       }
     }
@@ -470,11 +617,9 @@ export class OpenCodeService {
     const sessionID = props?.sessionID;
     const statusType = props?.status?.type;
     const isIdle = event.type === EVENT_TYPES.SESSION_IDLE || statusType === SESSION_STATUS.IDLE;
-    const isError =
-      statusType === SESSION_STATUS.ERROR || statusType === SESSION_STATUS.DISCONNECTED;
 
-    if (sessionID && (isIdle || isError)) {
-      this.finalizeSession(sessionID, isError, props?.status?.error);
+    if (sessionID && isIdle) {
+      this.finalizeSession(sessionID, false);
     }
   }
 
@@ -482,6 +627,16 @@ export class OpenCodeService {
     const state = this.sessionMessageState.get(sessionID);
     if (state?.messageBuffer) {
       state.lastCompleteMessage = state.messageBuffer;
+    }
+
+    if (state?.lastCompleteMessage) {
+      getDebugLogWriter().writeCompleteMessage(state.lastCompleteMessage);
+    }
+
+    if (isError) {
+      getDebugLogWriter().writeSessionEvent(`Error: ${errorMessage || 'unknown error'}`);
+    } else {
+      getDebugLogWriter().writeSessionEvent('Session idle');
     }
 
     const callbacks = this.sessionCompletionCallbacks.get(sessionID);

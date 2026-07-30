@@ -11,6 +11,7 @@ A GitHub Action that runs AI workflows using OpenCode SDK with validation script
 - **Secure execution**: Path traversal prevention, secret masking, input validation
 - **Docker-based**: Consistent environment across all runs
 - **Configurable**: Timeout settings, environment variables, input prompts
+- **Workflow Creator Skill**: Claude Code skill that guides you through creating multi-job workflows ([docs](docs/workflow-creator.md))
 
 ## Platform Support
 
@@ -36,7 +37,7 @@ jobs:
   run-workflow:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Run AI Workflow
         uses: arch-playground/ai-workflow-runner@v1
@@ -62,29 +63,29 @@ jobs:
   run-workflow:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Write config files
         run: |
-          echo '${{ secrets.OPENCODE_AUTH }}' > auth.json
+          echo '${{ secrets.OPENCODE_AUTH }}' > ${{ runner.temp }}/auth.json
 
       - name: Run AI Workflow
         uses: arch-playground/ai-workflow-runner@v1
         with:
           workflow_path: 'workflow.md'
-          auth_config: 'auth.json'
+          auth_config: '${{ runner.temp }}/auth.json'
           model: 'anthropic/claude-sonnet-4-5-20250929'
 
       - name: Cleanup
         if: always()
-        run: rm -f auth.json
+        run: rm -f ${{ runner.temp }}/auth.json
 ```
 
 ## Inputs
 
 | Input                    | Description                                                                                                                            | Required | Default   |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | -------- | --------- |
-| `workflow_path`          | Path to the workflow.md file (relative to workspace root)                                                                              | Yes      | -         |
+| `workflow_path`          | Path to the workflow.md file (relative to workspace root). Required unless `list_models` is `'true'`.                                  | No       | `''`      |
 | `prompt`                 | Input prompt to pass to the workflow (max 100KB)                                                                                       | No       | `''`      |
 | `env_vars`               | JSON object of environment variables (max 64KB, 100 entries)                                                                           | No       | `'{}'`    |
 | `timeout_minutes`        | Maximum execution time in minutes                                                                                                      | No       | `30`      |
@@ -137,23 +138,23 @@ Store your configuration in GitHub Secrets and Variables, then write them to fil
 
 ```yaml
 steps:
-  - uses: actions/checkout@v4
+  - uses: actions/checkout@v6
 
   - name: Write config files
     run: |
-      echo '${{ vars.OPENCODE_CONFIG }}' > config.json
-      echo '${{ secrets.OPENCODE_AUTH }}' > auth.json
+      echo '${{ vars.OPENCODE_CONFIG }}' > ${{ runner.temp }}/config.json
+      echo '${{ secrets.OPENCODE_AUTH }}' > ${{ runner.temp }}/auth.json
 
   - name: Run AI Workflow
     uses: arch-playground/ai-workflow-runner@v1
     with:
       workflow_path: 'workflow.md'
-      opencode_config: 'config.json'
-      auth_config: 'auth.json'
+      opencode_config: '${{ runner.temp }}/config.json'
+      auth_config: '${{ runner.temp }}/auth.json'
 
   - name: Cleanup config files
     if: always()
-    run: rm -f config.json auth.json
+    run: rm -f ${{ runner.temp }}/config.json ${{ runner.temp }}/auth.json
 ```
 
 > **Note**: Use `vars.*` for non-sensitive config and `secrets.*` for auth files containing API keys or tokens. Add a cleanup step with `if: always()` for self-hosted runners.
@@ -192,15 +193,14 @@ Use the `model` input to override the default model from your config file:
 
 ### Listing Available Models
 
-Set `list_models: 'true'` to print available models and exit without running a workflow. The `workflow_path` input is not validated when listing models.
+Set `list_models: 'true'` to print available models and exit without running a workflow. No `workflow_path` is needed when listing models.
 
 ```yaml
 - name: List Available Models
   uses: arch-playground/ai-workflow-runner@v1
   with:
-    workflow_path: ''
     list_models: 'true'
-    auth_config: 'auth.json'
+    auth_config: '${{ runner.temp }}/auth.json'
 ```
 
 ## Examples
@@ -345,6 +345,8 @@ DOCKER_IMAGE=ai-workflow-runner:local npm run test:integration
 
 ```
 ai-workflow-runner/
+├── skills/
+│   └── workflow-creator/     # Claude Code skill (see "Claude Code Skill" section)
 ├── src/
 │   ├── index.ts              # Main entry point
 │   ├── runner.ts             # Workflow runner

@@ -10,6 +10,7 @@ import {
 } from './security.js';
 import { getOpenCodeService, OpenCodeService } from './opencode.js';
 import { executeValidationScript } from './validation.js';
+import { initDebugLogWriter } from './debug-log-writer.js';
 
 const DEFAULT_TIMEOUT_MS = 300_000;
 
@@ -62,6 +63,12 @@ export async function runWorkflow(
   core.info(`Environment variables: ${Object.keys(inputs.envVars).length} entries`);
 
   const opencode = getOpenCodeService();
+
+  if (inputs.debugLog) {
+    initDebugLogWriter(inputs.debugLogPath);
+    core.info(`[OpenCode] Debug logging enabled: ${inputs.debugLogPath}`);
+  }
+
   let session: OpenCodeSession;
 
   try {
@@ -131,7 +138,7 @@ async function handleListModels(inputs: ActionInputs): Promise<RunnerResult> {
 
     core.info('=== Available Models ===');
     for (const model of models) {
-      core.info(`  - ${model.id}: ${model.name} (${model.provider})`);
+      core.info(`  - ${model.providerId}/${model.id}: ${model.name} (${model.provider})`);
     }
     core.info('========================');
 
@@ -234,6 +241,8 @@ async function runValidationLoop(
         abortSignal,
       });
 
+      core.info(`[Validation] Script output: ${validationResult.continueMessage || 'true'}`);
+
       if (validationResult.success) {
         core.info('[Validation] Success - workflow complete');
         return currentSession;
@@ -245,7 +254,9 @@ async function runValidationLoop(
         );
       }
 
-      core.info('[Validation] Retry - sending feedback to OpenCode');
+      core.info(
+        `[Validation] Retry - sending feedback to OpenCode: ${validationResult.continueMessage}`
+      );
       currentSession = await opencode.sendFollowUp(
         currentSession.sessionId,
         validationResult.continueMessage,

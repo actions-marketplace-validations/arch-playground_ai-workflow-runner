@@ -1,4 +1,4 @@
-import { createOpencode, OpencodeClient } from '@opencode-ai/sdk';
+import { createOpencode, OpencodeClient } from '@opencode-ai/sdk/v2';
 
 export interface MockClient {
   session: {
@@ -11,7 +11,12 @@ export interface MockClient {
   config: {
     providers: jest.Mock;
   };
-  postSessionIdPermissionsPermissionId: jest.Mock;
+  auth: {
+    set: jest.Mock;
+  };
+  permission: {
+    reply: jest.Mock;
+  };
 }
 
 export interface MockServer {
@@ -23,6 +28,7 @@ export interface EventControl {
   generator: AsyncGenerator<unknown, void, unknown>;
   emit: (event: unknown) => void;
   stop: () => void;
+  hang: () => void;
 }
 
 export function createEventGenerator(): EventControl {
@@ -67,6 +73,9 @@ export function createEventGenerator(): EventControl {
         pendingResolve({ value: undefined, done: true });
       }
     },
+    hang: (): void => {
+      done = true;
+    },
   };
 }
 
@@ -89,7 +98,12 @@ export function createMockClient(): MockClient {
     config: {
       providers: jest.fn().mockResolvedValue({ data: { providers: [] } }),
     },
-    postSessionIdPermissionsPermissionId: jest.fn().mockResolvedValue({}),
+    auth: {
+      set: jest.fn().mockResolvedValue({ data: {} }),
+    },
+    permission: {
+      reply: jest.fn().mockResolvedValue({}),
+    },
   };
 }
 
